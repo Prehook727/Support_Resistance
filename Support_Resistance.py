@@ -8,15 +8,18 @@ import os
 import copy
 from sklearn.metrics import label_ranking_average_precision_score  # 实际未使用，可保留
 
-# ==================== 0. 全局配置 ====================
+# config
 class Config:
     # 数据
-    csv_path = r"D:\WORK\categories\category3\000001.csv"          # 替换为你的OHLCV CSV路径
+    csv_path = r"./000001.csv"          # 替换为你的OHLCV CSV路径
     symbol_col = None                   # 若有多标的，指定列名；否则None
     date_col = "date"
     ohlcv_cols = ["open","high","low","close","volume"]
     seq_len = 60                        # 历史窗口长度（K线根数）
-    future_horizon = 10                 # 未来窗口长度（用于打标签）
+                    # 未来窗口长度（用于打标签）
+    future_horizon_base = 10            # 基础未来窗口长度（动态窗口的基准）
+    future_horizon_max = 20             # 动态窗口最大长度
+    future_horizon_min = 5              # 动态窗口最小长度
     reversal_alpha = 0.5                # 反转确认阈值（以ATR为单位）
     train_ratio = 0.7
     val_ratio = 0.15
@@ -25,9 +28,19 @@ class Config:
     atr_period = 14
     volume_ma_period = 20
     rolling_norm_window = 100           # 滚动归一化窗口
+    rsi_period = 14                     # RSI周期
+    macd_fast = 12                      # MACD快线周期
+    macd_slow = 26                      # MACD慢线周期
+    macd_signal = 9                     # MACD信号线周期
+    ma_periods = [5, 10, 20, 60]        # 均线周期
+    top_k_features = 20                 # 特征筛选保留的数量
 
     # 候选价格
-    candidate_mode = "high_low"         # 从历史窗口的最高价、最低价中生成
+    candidate_mode = "high_low_vol_int" # 扩充：高低点+成交量密集区+整数关口
+    vol_cluster_bins = 20               # 成交量密集区分箱数
+    vol_cluster_top_k = 5               # 取成交量最高的K个区间
+    int_gap = [0.1, 1.0, 5.0]           # 整数关口间隔（0.1/1/5元）
+    candidate_min_dist_ratio = 0.001    # 候选价最小距离（占当前价格比例）
 
     # 模型
     d_model = 64
@@ -42,12 +55,13 @@ class Config:
     lr = 0.001
     weight_decay = 1e-5
     margin = 0.2
+    pos_weight = 3.0                    # 正样本加权系数
     patience = 15                       # 早停耐心
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
 cfg = Config()
 
-# ==================== 1. 数据准备（特征工程） ====================
+# 1. 数据准备（特征工程）
 def load_and_preprocess(csv_path):
     """
     从CSV读取原始OHLCV数据，完成特征工程，返回带有全部特征的DataFrame。
@@ -134,14 +148,15 @@ def normalize_features(df):
     df.dropna(inplace=True)
     return df
 
-# ==================== 2. 数据集与样本生成 ====================
+# 2.样本生成
 class SRDataset(Dataset):
     """
     输入: DataFrame包含特征列及原始high,low,close,atr
+    改进：动态窗口、区间标签、扩充候选价
     """
-    def __init__(self, df, seq_len, future_horizon, reversal_alpha):
+    def __init__(self, df, seq_len, future_horizon_base, reversal_alpha):
         self.seq_len = seq_len
-        self.future_horizon = future_horizon
+        self.future_horizon_base = future_horizon_base
         self.alpha = reversal_alpha
 
         # 提取特征矩阵 (已归一化)
@@ -150,39 +165,117 @@ class SRDataset(Dataset):
         self.raw_low = df['low'].values
         self.raw_close = df['close'].values
         self.atr = df['atr'].values
-
-        self.valid_indices = list(range(seq_len, len(df) - future_horizon))
+        self.atr_ratio = df['atr_ratio'].values if 'atr_ratio' in df.columns else np.ones_like(df['atr'].values)
+        
+        self.valid_indices = list(range(seq_len, len(df) - cfg.future_horizon_max))
 
     def __len__(self):
         return len(self.valid_indices)
+    def _get_dynamic_future_horizon(self, atr_ratio):
+        """★ 改进点：动态未来窗口（基于ATR波动率）"""
+        # ATR_ratio>1 → 高波动 → 窗口变大；<1 → 低波动 → 窗口变小
+        horizon = int(self.future_horizon_base * atr_ratio)
+        horizon = np.clip(horizon, cfg.future_horizon_min, cfg.future_horizon_max)
+        return horizon
 
-    def _extract_candidates(self, high_seq, low_seq):
-        if cfg.candidate_mode == "high_low":
-            candidates = np.unique(np.concatenate([high_seq, low_seq]))
+    def _get_volume_clusters(self, high_seq, low_seq, volume_seq):
+        """★ 改进点：计算成交量密集区候选价"""
+        # 价格区间分箱
+        price_min = low_seq.min()
+        price_max = high_seq.max()
+        bins = np.linspace(price_min, price_max, cfg.vol_cluster_bins + 1)
+        # 计算每个价格箱的成交量
+        price_mid = (high_seq + low_seq) / 2  # 用K线中点代表价格
+        bin_indices = np.digitize(price_mid, bins) - 1
+        bin_indices = np.clip(bin_indices, 0, cfg.vol_cluster_bins - 1)
+        
+        bin_volume = np.zeros(cfg.vol_cluster_bins)
+        for i in range(len(bin_indices)):
+            bin_volume[bin_indices[i]] += volume_seq[i]
+        
+        # 取成交量最高的K个箱，取箱中点作为候选价
+        top_bin_indices = np.argsort(bin_volume)[-cfg.vol_cluster_top_k:]
+        cluster_prices = [(bins[i] + bins[i+1]) / 2 for i in top_bin_indices]
+        return np.array(cluster_prices)
+
+    def _get_integer_levels(self, current_price):
+        """★ 改进点：生成整数关口候选价"""
+        int_levels = []
+        for gap in cfg.int_gap:
+            base = np.floor(current_price / gap) * gap
+            # 生成当前价格附近的±3个关口
+            for offset in [-3, -2, -1, 0, 1, 2, 3]:
+                level = base + offset * gap
+                if level > 0:  # 价格不能为负
+                    int_levels.append(level)
+        return np.unique(int_levels)
+
+    def _filter_invalid_candidates(self, candidates, current_price):
+        """★ 改进点：过滤无效候选价（距离过近）"""
+        if len(candidates) < 2:
+            return candidates
+        # 按价格排序
+        candidates = np.sort(candidates)
+        # 计算相邻候选价的距离
+        dists = np.diff(candidates)
+        # 最小距离阈值
+        min_dist = current_price * cfg.candidate_min_dist_ratio
+        # 保留距离大于阈值的候选价
+        keep = [True]  # 第一个必保留
+        for i in range(1, len(candidates)):
+            if candidates[i] - candidates[i-1] >= min_dist:
+                keep.append(True)
+            else:
+                keep.append(False)
+        return candidates[keep]
+    def _extract_candidates(self, high_seq, low_seq, volume_seq, current_price):
+        """★ 改进点：扩充候选价（高低点+成交量密集区+整数关口）"""
+        candidates = []
+        # 1. 原有高低点
+        if "high_low" in cfg.candidate_mode:
+            candidates.extend(np.unique(np.concatenate([high_seq, low_seq])))
+        # 2. 成交量密集区
+        if "vol" in cfg.candidate_mode:
+            vol_clusters = self._get_volume_clusters(high_seq, low_seq, volume_seq)
+            candidates.extend(vol_clusters)
+        # 3. 整数关口
+        if "int" in cfg.candidate_mode:
+            int_levels = self._get_integer_levels(current_price)
+            candidates.extend(int_levels)
+        
+        # 去重+过滤无效候选价
+        candidates = np.unique(candidates)
+        candidates = self._filter_invalid_candidates(candidates, current_price)
         return candidates
 
     def _generate_label(self, candidates, future_high, future_low, future_close, current_atr, direction):
+        """★ 改进点：区间标签（候选价落在真实支撑/压力区间内即视为正样本）"""
         labels = np.zeros(len(candidates), dtype=np.float32)
         thresh = self.alpha * current_atr
-        
+        # 真实支撑/压力区间：核心价格±thresh
         for i, p in enumerate(candidates):
             if direction == 'resistance':
-                breached = future_high > p
+                # 压力区间：p ± thresh
+                resistance_range = [p - thresh, p + thresh]
+                # 检查未来是否突破区间且反转
+                breached = (future_high > resistance_range[1])
                 if not np.any(breached): 
                     continue
                 idx = np.argmax(breached)
                 if idx + 1 < len(future_close):
                     after = future_close[idx+1:]
-                    if len(after) > 0 and np.any(after < p - thresh):
+                    if len(after) > 0 and np.any(after < resistance_range[0]):
                         labels[i] = 1.0
             else: # support
-                breached = future_low < p
+                # 支撑区间：p ± thresh
+                support_range = [p - thresh, p + thresh]
+                breached = (future_low < support_range[0])
                 if not np.any(breached): 
                     continue
                 idx = np.argmax(breached)
                 if idx + 1 < len(future_close):
                     after = future_close[idx+1:]
-                    if len(after) > 0 and np.any(after > p + thresh):
+                    if len(after) > 0 and np.any(after > support_range[1]):
                         labels[i] = 1.0
         return labels
 
@@ -190,27 +283,37 @@ class SRDataset(Dataset):
         t = self.valid_indices[idx]
         # 历史序列 (特征窗口)
         feat_seq = self.features[t - self.seq_len : t]
-        # 候选价格：基于该窗口内的原始最高价/最低价
+        # 候选价格相关数据
         high_seq = self.raw_high[t - self.seq_len : t]
         low_seq  = self.raw_low[t - self.seq_len : t]
-        candidates_raw = self._extract_candidates(high_seq, low_seq)
-
-        # ★ 修正1：候选价格归一化 —— 转换为相对于当前收盘价的相对变化率
+        volume_seq = self.features[t - self.seq_len : t][:, self.features.shape[1]-5]  # 取成交量特征列
         current_close = self.raw_close[t - 1]  # 窗口最后一根K线收盘价
+        
+        # 扩充候选价
+        candidates_raw = self._extract_candidates(high_seq, low_seq, volume_seq, current_close)
+
+        # 候选价格归一化 —— 转换为相对于当前收盘价的相对变化率
         candidates_norm = (candidates_raw - current_close) / (current_close + 1e-8)
 
+        # ★ 动态未来窗口
+        atr_ratio = self.atr_ratio[t-1] if t-1 < len(self.atr_ratio) else 1.0
+        future_horizon = self._get_dynamic_future_horizon(atr_ratio)
+        # 确保未来窗口不越界
+        future_horizon = min(future_horizon, len(self.raw_high) - t)
+
         # 未来数据用于标签
-        fut_high = self.raw_high[t : t + self.future_horizon]
-        fut_low  = self.raw_low[t : t + self.future_horizon]
-        fut_close = self.raw_close[t : t + self.future_horizon]
+        fut_high = self.raw_high[t : t + future_horizon]
+        fut_low  = self.raw_low[t : t + future_horizon]
+        fut_close = self.raw_close[t : t + future_horizon]
         current_atr = self.atr[t-1]
         
+        # 区间标签
         label_r = self._generate_label(candidates_raw, fut_high, fut_low, fut_close, current_atr, 'resistance')
         label_s = self._generate_label(candidates_raw, fut_high, fut_low, fut_close, current_atr, 'support')
 
         return {
             'seq': torch.tensor(feat_seq),
-            'candidates': torch.tensor(candidates_norm, dtype=torch.float32),  # 归一化后的候选价
+            'candidates': torch.tensor(candidates_norm, dtype=torch.float32),
             'label_r': torch.tensor(label_r),
             'label_s': torch.tensor(label_s)
         }
@@ -234,7 +337,7 @@ def collate_fn(batch):
         mask[i, :n] = True
     return seq, cand_padded, label_r, label_s, mask
 
-# ==================== 3. 模型 (双头输出) ====================
+# 3. 模型 
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=5000):
         super().__init__()
@@ -309,7 +412,7 @@ class SupportResistanceModel(nn.Module):
             sup_scores = sup_scores.masked_fill(~mask, float('-inf'))
         return res_scores, sup_scores
 
-# ==================== 4. 损失与评估指标（已修复） ====================
+#  4. 损失与评估指标
 class PairwiseRankingLoss(nn.Module):
     def __init__(self, margin=0.2):
         super().__init__()
@@ -379,7 +482,7 @@ def compute_metrics(res_scores, sup_scores, label_r, label_s, mask=None):
 
             # Precision@1
             p1_sum += top1_label
-            # ★ 修正2：正确的Recall@1 = 是否在第1位 / 真实正样本总数
+            
             r1_sum += (top1_label / max(total_pos, 1e-6))
             
             # MRR
@@ -389,21 +492,20 @@ def compute_metrics(res_scores, sup_scores, label_r, label_s, mask=None):
                 mrr_sum += 1.0 / first_rank
             count += 1
 
-            # ★ 修正3：区间容错指标 —— 正确使用容错区间
+            
             top_k = min(5, len(s))
             top_k_indices = torch.topk(s, k=top_k, largest=True).indices.cpu().numpy()
             true_pos_indices = np.where(l.cpu().numpy() == 1)[0]
 
             # 容错区间：对每个预测位置，将其±容错范围内的索引视为预测阳性
-            tolerance = 1  # 容错半径（候选数量单位），也可设为动态
+            tolerance = 1  
             predicted_set = set()
             for idx in top_k_indices:
                 for i in range(max(0, idx - tolerance), min(len(l), idx + tolerance + 1)):
                     predicted_set.add(i)
             true_set = set(true_pos_indices)
 
-            # 实际预测集合取top_k精确位置（若希望完全使用容错区间，可改为predicted_set）
-            # 这里同时计算两种：严格与容错。我们返回容错版本的指标。
+            
             intersection = true_set.intersection(predicted_set)
             prec = len(intersection) / len(predicted_set) if len(predicted_set) > 0 else 0.0
             rec = len(intersection) / len(true_set) if len(true_set) > 0 else 0.0
@@ -518,21 +620,21 @@ def get_latest_prediction_with_types(csv_path, model_path="sr_transformer_best.p
     raw_low  = df_norm['low'].values
     raw_close = df_norm['close'].values
 
-    # 最后窗口
+    
     latest_features = features[-seq_len:].reshape(1, seq_len, -1)
     latest_raw_high = raw_high[-seq_len:]
     latest_raw_low  = raw_low[-seq_len:]
     current_close   = raw_close[-1]
     current_date    = df_full[cfg.date_col].iloc[-1]
 
-    # ========== 生成候选池并按价格拆分 ==========
+    
     all_candidates = np.unique(np.concatenate([latest_raw_high, latest_raw_low]))
     # 支撑候选：严格小于当前价
     sup_raw = all_candidates[all_candidates < current_close]
     # 压力候选：严格大于当前价
     res_raw = all_candidates[all_candidates > current_close]
 
-    # ========== 加载模型 ==========
+   
     input_dim = features.shape[1]
     model = SupportResistanceModel(input_dim, d_model=cfg.d_model, nhead=cfg.nhead,
                                    num_layers=cfg.num_layers, dropout=cfg.dropout)
@@ -545,7 +647,7 @@ def get_latest_prediction_with_types(csv_path, model_path="sr_transformer_best.p
     model.to(cfg.device)
     model.eval()
 
-    # ========== 推理并聚类 ==========
+   
     support_intervals, sup_probs = [], []
     resistance_intervals, res_probs = [], []
 
@@ -554,7 +656,6 @@ def get_latest_prediction_with_types(csv_path, model_path="sr_transformer_best.p
 
         # --- 支撑位 ---
         if len(sup_raw) > 0:
-            # 聚类，避免密集输出
             sup_clustered = cluster_candidates(sup_raw, min_distance_ratio=0.005,
                                                current_price=current_close)
             sup_norm = (sup_clustered - current_close) / (current_close + 1e-8)
@@ -589,7 +690,7 @@ def get_latest_prediction_with_types(csv_path, model_path="sr_transformer_best.p
     return (support_intervals, sup_probs,
             resistance_intervals, res_probs,
             current_close, current_date)
-# ==================== 7. 主训练流程 ====================
+# 7. 训练流程 
 def main_training_loop():
     device = cfg.device
     print(f"Using device: {device}")
@@ -617,8 +718,8 @@ def main_training_loop():
     print(f"Data sizes: train={len(train_df)}, val={len(val_df)}, test={len(test_df)}")
 
     # 3. 构建数据集和DataLoader
-    train_dataset = SRDataset(train_df, cfg.seq_len, cfg.future_horizon, cfg.reversal_alpha)
-    val_dataset   = SRDataset(val_df, cfg.seq_len, cfg.future_horizon, cfg.reversal_alpha)
+    train_dataset = SRDataset(train_df, cfg.seq_len, cfg.future_horizon_base, cfg.reversal_alpha)
+    val_dataset   = SRDataset(val_df, cfg.seq_len, cfg.future_horizon_base, cfg.reversal_alpha)
 
     train_loader = DataLoader(train_dataset, batch_size=cfg.batch_size, shuffle=True,
                               collate_fn=collate_fn, num_workers=0)
@@ -663,7 +764,7 @@ def main_training_loop():
     print(f"Model saved as {model_save_path}")
 
     # 6. 测试集评估
-    test_dataset = SRDataset(test_df, cfg.seq_len, cfg.future_horizon, cfg.reversal_alpha)
+    test_dataset = SRDataset(test_df, cfg.seq_len, cfg.future_horizon_base, cfg.reversal_alpha)
     test_loader  = DataLoader(test_dataset, batch_size=cfg.batch_size, shuffle=False,
                               collate_fn=collate_fn, num_workers=0)
     test_loss, p1, r1, mrr, int_prec, int_recall, int_f1 = validate_epoch(model, test_loader, criterion, device)
@@ -672,8 +773,6 @@ def main_training_loop():
 
 if __name__ == "__main__":
     main_training_loop()
-    
-    # 示例：获取最新支撑位和压力位预测
     try:
         sup_intervals, sup_probs, res_intervals, res_probs, cur_price, cur_date = \
             get_latest_prediction_with_types(cfg.csv_path)
